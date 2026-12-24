@@ -2,8 +2,8 @@
 
 **Dokumenttyp:** Requirements Specification  
 **Projekt:** Home Assistant Blueprint – Motion Light Plus  
-**Stand:** 2026-10-10  
-**Version:** 1.0
+**Stand:** 2026-12-24  
+**Version:** 1.1
 
 ---
 
@@ -204,8 +204,8 @@ Beim Verlassen des Dauerlicht-Modus muss eine konfigurierbare Fade-Out- bzw. Üb
 ### REQ-080 – Optionaler Putz-Taster
 Ein Putzmodus muss optional über einen `input_button` ausgelöst werden können.
 
-### REQ-081 – Maximale Helligkeit
-Beim Aktivieren des Putzmodus muss das Licht auf 100 % Helligkeit geschaltet werden.
+### REQ-081 – Putz-Helligkeit
+Beim Aktivieren des Putzmodus muss das Licht auf die konfigurierte Putz-Helligkeit (Standard 100 %) geschaltet werden.
 
 ### REQ-082 – Putzmodus-Dauer
 Die Dauer des Putzmodus muss konfigurierbar sein.
@@ -344,3 +344,34 @@ Blueprint und Repository müssen eine nachvollziehbare Versionsinformation entha
 
 ### REQ-153 – Changelog
 Änderungen zwischen veröffentlichten Versionen müssen in einer `CHANGELOG.md` dokumentiert werden.
+
+---
+
+## 16. Ergänzungen in Version 1.3.0
+
+### REQ-160 – Gezielte Trigger
+Der Blueprint darf nur durch ausgewählte Entitäten, verwendete Modusgrenzen sowie Start und Neuladen ausgelöst werden, nicht durch andere Änderungen in Home Assistant.
+
+### REQ-161 – Nachlaufzeit je Modus
+Nacht- und Schlafmodus müssen eine eigene Nachlaufzeit unterstützen. Ohne Angabe gilt die allgemeine Nachlaufzeit.
+
+### REQ-162 – Steuerungsart der Zeitmodi
+Nacht- und Schlafmodus müssen nach Uhrzeit, Schalter/Zeitplan oder Sonnenstand steuerbar sein.
+
+### REQ-163 – Moduswechsel bei laufender Bewegung
+Brennendes Licht muss bei einem Moduswechsel auf den neuen Modus umgestellt werden, solange Bewegung erkannt wird.
+
+### REQ-164 – Dunkelwerden bei laufender Bewegung
+Unterschreitet der Lux-Wert bei laufender Bewegung den Grenzwert, muss das Licht eingeschaltet werden, außer es wurde kurz zuvor ausgeschaltet.
+
+### REQ-165 – Manuelle Einstellung
+Optional müssen von Hand geänderte Helligkeit und Farbe bis zum Ausschalten erhalten bleiben.
+
+### REQ-166 – Mehrere Leuchten
+Es müssen mehrere Leuchten sowie Bereiche, Etagen, Labels und Geräte steuerbar sein.
+
+### REQ-167 – Eigene Aktionen
+Nach dem Ein- und Ausschalten müssen optionale eigene Aktionen ausführbar sein.
+
+### REQ-168 – Abwärtskompatibilität
+Bestehende Input-Namen dürfen nicht geändert werden; neue Inputs benötigen einen Standardwert.

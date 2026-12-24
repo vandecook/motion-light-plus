@@ -1,17 +1,22 @@
 # Motion Light Plus
-# Version: 1.2.2
+# Version: 1.3.0
 # Repository: https://github.com/vandecook/motion-light-plus
 #
 # Home Assistant automation blueprint for motion-controlled lighting.
 # Includes optional daylight suppression, night/sleep modes, cleaning mode,
 # continuous-light override, automation lockout, restart fallback and watchdog.
+#
+# Design: every trigger restarts one single run (mode: restart). The run derives
+# the whole situation from current states, acts once and then waits for the next
+# deadline. Only the entities selected below (plus time/sun boundaries that are
+# actually in use) can start a run - there is no listener on all state changes.
 
 blueprint:
-  name: Motion Light Plus (1.2.2)
+  name: Motion Light Plus (1.3.0)
   description: >-
     💡 Motion Light Plus – flexible motion-controlled lighting for Home Assistant.
 
-    🏷️ Version: 1.2.2
+    🏷️ Version: 1.3.0
 
     🇩🇪 DEUTSCH
     Schaltet ein Licht über einen oder mehrere Bewegungs-/Präsenzmelder und
@@ -24,8 +29,11 @@ blueprint:
     • Schlafmodus ist ein Untermodus des Nachtmodus und kann zusätzlich eine
       maximale Leuchtdauer pro Aktivierung erzwingen.
     • Dauerlicht-Override hält das Licht unabhängig von Bewegung eingeschaltet.
-    • Putzmodus schaltet zeitlich begrenzt auf maximale Helligkeit.
+    • Putzmodus schaltet zeitlich begrenzt auf eine eigene, helle Einstellung.
     • „Automatik aus“ übergibt die Leuchte vollständig an die manuelle Bedienung.
+    • Nacht- und Schlafmodus wahlweise nach Uhrzeit, Schalter oder Sonnenstand.
+    • Eigener Nachlauf für Nacht- und Schlafmodus.
+    • Reagiert ausschließlich auf die hier ausgewählten Entitäten.
     • Restart-Fallback und Watchdog reduzieren das Risiko eines hängen gebliebenen
       eingeschalteten Lichts.
     • Fade-In und Fade-Out sind für Normal-, Nacht-, Schlaf-, Dauerlicht- und
@@ -46,8 +54,11 @@ blueprint:
     • Sleep mode is a sub-mode of night mode and can enforce a maximum light-on
       duration per activation.
     • Continuous-light override keeps the light on independently of motion.
-    • Cleaning mode temporarily switches the light to maximum brightness.
+    • Cleaning mode temporarily switches the light to its own bright setting.
     • “Automation off” hands full control of the light back to manual operation.
+    • Night and sleep mode by time, switch or sun elevation.
+    • Separate switch-off delay for night and sleep mode.
+    • Only reacts to the entities selected here.
     • Restart fallback and watchdog reduce the risk of a light remaining on.
     • Fade-in and fade-out can be configured separately for normal, night, sleep,
       continuous-light and cleaning modes.
@@ -58,7 +69,7 @@ blueprint:
   source_url: https://github.com/vandecook/motion-light-plus/blob/main/blueprints/automation/motion_light_plus.yaml
 
   homeassistant:
-    min_version: 2024.6.0
+    min_version: 2024.10.0
 
   input:
     devices:
@@ -78,10 +89,26 @@ blueprint:
 
         light_entity:
           name: Licht
-          description: Zu steuernde Light-Entity.
+          description: >-
+            Eine oder mehrere Leuchten bzw. Lichtgruppen. Alle werden gemeinsam
+            geschaltet.
           selector:
             entity:
               filter:
+                - domain: light
+              multiple: true
+
+        additional_lights:
+          name: Weitere Leuchten per Bereich, Etage, Label oder Gerät
+          description: >-
+            Optional. Wird zusätzlich zur Auswahl oben geschaltet. Achtung: Ein
+            Bereich umfasst alle Light-Entitäten darin, auch Anzeige-LEDs. Wird nur
+            eine dieser Leuchten von Hand eingeschaltet, startet das den Watchdog
+            nicht; dafür die Leuchte oben auswählen.
+          default: {}
+          selector:
+            target:
+              entity:
                 - domain: light
 
         illuminance_sensor:
@@ -89,7 +116,7 @@ blueprint:
           description: >-
             Optional. Wird kein Sensor gewählt, wird die Lux-Prüfung vollständig
             übersprungen. Die Lux-Prüfung wirkt nur im normalen Tagesbetrieb.
-          default: ""
+          default: []
           selector:
             entity:
               filter:
@@ -113,6 +140,21 @@ blueprint:
               step: 1
               unit_of_measurement: lx
               mode: box
+
+        lux_fallback:
+          name: Verhalten bei ausgefallenem Helligkeitssensor
+          description: >-
+            Gilt nur, wenn ein Sensor gewählt ist, aber keinen gültigen Wert liefert.
+          default: "off"
+          selector:
+            select:
+              options:
+                - label: Nicht einschalten
+                  value: "off"
+                - label: Einschalten
+                  value: "on"
+                - label: Nur einschalten, wenn die Sonne untergegangen ist
+                  value: sun
 
         normal_brightness:
           name: Helligkeit
@@ -178,6 +220,46 @@ blueprint:
           selector:
             boolean:
 
+        night_source:
+          name: Nachtmodus steuern nach
+          default: time
+          selector:
+            select:
+              options:
+                - label: Uhrzeit
+                  value: time
+                - label: Schalter / Zeitplan
+                  value: entity
+                - label: Sonnenstand
+                  value: sun
+
+        night_switch:
+          name: Nachtmodus-Schalter
+          description: >-
+            Nur bei Steuerung nach Schalter. Der Modus gilt, solange die Entität ON ist.
+          default: []
+          selector:
+            entity:
+              filter:
+                - domain: input_boolean
+                - domain: switch
+                - domain: schedule
+                - domain: binary_sensor
+
+        night_sun_elevation:
+          name: Nachtmodus unter Sonnenhöhe
+          description: >-
+            Nur bei Steuerung nach Sonnenstand. 0° ist etwa Sonnenuntergang, -6° das
+            Ende der bürgerlichen Dämmerung.
+          default: -4
+          selector:
+            number:
+              min: -18
+              max: 20
+              step: 0.5
+              unit_of_measurement: "°"
+              mode: box
+
         night_start:
           name: Nachtmodus ab
           default: "22:00:00"
@@ -210,6 +292,20 @@ blueprint:
               min: 2000
               max: 6500
 
+        night_no_motion_wait:
+          name: Nachlaufzeit im Nachtmodus
+          description: >-
+            Zeit ab „keine Bewegung“ bis zum Ausschalten. 0 schaltet mit dem Sensor aus,
+            -1 übernimmt die allgemeine Nachlaufzeit.
+          default: -1
+          selector:
+            number:
+              min: -1
+              max: 3600
+              step: 1
+              unit_of_measurement: "s"
+              mode: box
+
         night_fade_in:
           name: Fade-In
           default: 1
@@ -239,11 +335,51 @@ blueprint:
         sleep_enabled:
           name: Schlafmodus aktivieren
           description: >-
-            Untermodus des Nachtmodus. Das Zeitfenster sollte vollständig innerhalb
-            des Nachtmodus liegen.
+            Untermodus des Nachtmodus. Wirkt nur, solange auch der Nachtmodus aktiv ist,
+            unabhängig davon, wonach die beiden gesteuert werden.
           default: false
           selector:
             boolean:
+
+        sleep_source:
+          name: Schlafmodus steuern nach
+          default: time
+          selector:
+            select:
+              options:
+                - label: Uhrzeit
+                  value: time
+                - label: Schalter / Zeitplan
+                  value: entity
+                - label: Sonnenstand
+                  value: sun
+
+        sleep_switch:
+          name: Schlafmodus-Schalter
+          description: >-
+            Nur bei Steuerung nach Schalter. Der Modus gilt, solange die Entität ON ist.
+          default: []
+          selector:
+            entity:
+              filter:
+                - domain: input_boolean
+                - domain: switch
+                - domain: schedule
+                - domain: binary_sensor
+
+        sleep_sun_elevation:
+          name: Schlafmodus unter Sonnenhöhe
+          description: >-
+            Nur bei Steuerung nach Sonnenstand. 0° ist etwa Sonnenuntergang, -6° das
+            Ende der bürgerlichen Dämmerung.
+          default: -12
+          selector:
+            number:
+              min: -18
+              max: 20
+              step: 0.5
+              unit_of_measurement: "°"
+              mode: box
 
         sleep_start:
           name: Schlafmodus ab
@@ -276,6 +412,21 @@ blueprint:
               unit: kelvin
               min: 2000
               max: 6500
+
+        sleep_no_motion_wait:
+          name: Nachlaufzeit im Schlafmodus
+          description: >-
+            Zeit ab „keine Bewegung“ bis zum Ausschalten. 0 schaltet mit dem Sensor aus,
+            -1 übernimmt die allgemeine Nachlaufzeit.
+            Die maximale Leuchtdauer bleibt immer die Obergrenze.
+          default: -1
+          selector:
+            number:
+              min: -1
+              max: 3600
+              step: 1
+              unit_of_measurement: "s"
+              mode: box
 
         sleep_max_duration:
           name: Maximale Leuchtdauer
@@ -321,8 +472,8 @@ blueprint:
         no_motion_wait:
           name: Nachlaufzeit ohne Bewegung
           description: >-
-            Zeit ab dem Statuswechsel auf „keine Bewegung“. Vor dem Ausschalten
-            wird nochmals geprüft, ob weiterhin alle Bewegungsmelder OFF sind.
+            Zeit ab dem letzten Statuswechsel auf „keine Bewegung“. Neue Bewegung
+            startet sie von vorne. Nacht- und Schlafmodus können abweichen.
           default: 300
           selector:
             number:
@@ -346,8 +497,8 @@ blueprint:
         watchdog_timeout:
           name: Watchdog-Zeit
           description: >-
-            Sicherheitsgrenze für ein eingeschaltetes Licht bei gleichzeitig
-            fehlender Bewegung. Dauerlicht, Putzmodus und Automatik-Aus haben Vorrang.
+            Sicherheitsgrenze für Licht, das ohne Bewegung eingeschaltet wurde oder
+            dessen Bewegungsmelder nicht verfügbar ist. Dauerlicht, Putzmodus und Automatik-Aus haben Vorrang.
           default: 900
           selector:
             number:
@@ -366,7 +517,7 @@ blueprint:
           description: >-
             Optional. Solange ON, bleibt das Licht unabhängig von Bewegung,
             Lux-Grenze, Nachlauf und Watchdog eingeschaltet.
-          default: ""
+          default: []
           selector:
             entity:
               filter:
@@ -424,7 +575,7 @@ blueprint:
           description: >-
             Optionaler input_button. Ein Tastendruck startet den Putzmodus;
             ein weiterer Tastendruck startet dessen Laufzeit erneut.
-          default: ""
+          default: []
           selector:
             entity:
               filter:
@@ -440,6 +591,19 @@ blueprint:
               step: 60
               unit_of_measurement: s
               mode: box
+
+        cleaning_brightness:
+          name: Helligkeit
+          description: >-
+            Helligkeit während des Putzmodus.
+          default: 100
+          selector:
+            number:
+              min: 1
+              max: 100
+              step: 1
+              unit_of_measurement: "%"
+              mode: slider
 
         cleaning_color_temp:
           name: Farbtemperatur
@@ -481,60 +645,134 @@ blueprint:
           description: >-
             Optional. Solange ON, verändert dieser Blueprint das Licht nicht.
             Manuelle Bedienung hat damit vollständige Kontrolle.
-          default: ""
+          default: []
           selector:
             entity:
               filter:
                 - domain: input_boolean
                 - domain: switch
 
+        respect_manual:
+          name: Manuell eingestelltes Licht nicht verändern
+          description: >-
+            Brennt das Licht mit einer Helligkeit, die keinem Modus entspricht
+            (±2 %), bleiben Helligkeit und Farbe bis zum Ausschalten unverändert.
+            Ausgeschaltet wird es nach der allgemeinen Nachlaufzeit.
+          default: false
+          selector:
+            boolean:
+
+    custom_actions:
+      name: "🧩 Eigene Aktionen / Custom actions"
+      icon: mdi:playlist-play
+      collapsed: true
+      input:
+        turn_on_actions:
+          name: Nach dem Einschalten
+          description: >-
+            Läuft, wenn dieser Blueprint das ausgeschaltete Licht einschaltet. Kurz
+            halten: Ein neues Ereignis kann laufende Aktionen abbrechen.
+          default: []
+          selector:
+            action:
+
+        turn_off_actions:
+          name: Nach dem Ausschalten
+          description: Läuft, wenn dieser Blueprint das Licht ausschaltet.
+          default: []
+          selector:
+            action:
+
+trigger_variables:
+  night_enabled: !input night_enabled
+  night_source: !input night_source
+  sleep_enabled: !input sleep_enabled
+  sleep_source: !input sleep_source
+
 variables:
+  # --- Inputs -------------------------------------------------------------
   motion_sensors: !input motion_sensors
   light_entity: !input light_entity
+  additional_lights: !input additional_lights
   illuminance_sensor: !input illuminance_sensor
   lux_threshold: !input lux_threshold
-  color_temp_enabled: !input color_temp_enabled
-
+  lux_fallback: !input lux_fallback
   normal_brightness: !input normal_brightness
   normal_color_temp: !input normal_color_temp
   normal_fade_in: !input normal_fade_in
   normal_fade_out: !input normal_fade_out
-
+  color_temp_enabled: !input color_temp_enabled
   night_enabled: !input night_enabled
+  night_source: !input night_source
+  night_switch: !input night_switch
+  night_sun_elevation: !input night_sun_elevation
   night_start: !input night_start
   night_end: !input night_end
   night_brightness: !input night_brightness
   night_color_temp: !input night_color_temp
+  night_no_motion_wait: !input night_no_motion_wait
   night_fade_in: !input night_fade_in
   night_fade_out: !input night_fade_out
-
   sleep_enabled: !input sleep_enabled
+  sleep_source: !input sleep_source
+  sleep_switch: !input sleep_switch
+  sleep_sun_elevation: !input sleep_sun_elevation
   sleep_start: !input sleep_start
   sleep_end: !input sleep_end
   sleep_brightness: !input sleep_brightness
   sleep_color_temp: !input sleep_color_temp
+  sleep_no_motion_wait: !input sleep_no_motion_wait
   sleep_max_duration: !input sleep_max_duration
   sleep_fade_in: !input sleep_fade_in
   sleep_fade_out: !input sleep_fade_out
-
   no_motion_wait: !input no_motion_wait
   startup_delay: !input startup_delay
   watchdog_timeout: !input watchdog_timeout
-
   override_switch: !input override_switch
   override_brightness: !input override_brightness
   override_color_temp: !input override_color_temp
   override_fade_in: !input override_fade_in
   override_fade_out: !input override_fade_out
-
   cleaning_button: !input cleaning_button
   cleaning_duration: !input cleaning_duration
+  cleaning_brightness: !input cleaning_brightness
   cleaning_color_temp: !input cleaning_color_temp
   cleaning_fade_in: !input cleaning_fade_in
   cleaning_fade_out: !input cleaning_fade_out
-
   automation_disable_switch: !input automation_disable_switch
+  respect_manual: !input respect_manual
 
+  # --- Normalised lists ----------------------------------------------------
+  sensors: "{{ [motion_sensors] if motion_sensors is string else motion_sensors }}"
+  lights: >-
+    {% set t = additional_lights if additional_lights is mapping else {} %}
+    {% set ns = namespace(l=[light_entity] if light_entity is string else light_entity | list) %}
+    {% for key in ['entity_id', 'device_id', 'area_id', 'floor_id', 'label_id'] %}
+      {% set raw = t.get(key) or [] %}
+      {% for x in ([raw] if raw is string else raw) %}
+        {% if key == 'entity_id' %}{% set ns.l = ns.l + [x] %}
+        {% elif key == 'device_id' %}{% set ns.l = ns.l + device_entities(x) | list %}
+        {% elif key == 'area_id' %}{% set ns.l = ns.l + area_entities(x) | list %}
+        {% elif key == 'floor_id' %}
+          {% for a in floor_areas(x) %}{% set ns.l = ns.l + area_entities(a) | list %}{% endfor %}
+        {% else %}{% set ns.l = ns.l + label_entities(x) | list %}
+          {% for a in label_areas(x) %}{% set ns.l = ns.l + area_entities(a) | list %}{% endfor %}
+          {% for d in label_devices(x) %}{% set ns.l = ns.l + device_entities(d) | list %}{% endfor %}
+        {% endif %}
+      {% endfor %}
+    {% endfor %}
+    {{ ns.l | select('match', 'light[.]') | unique | list }}
+  # Situation at the moment of the trigger
+  event: "{{ trigger.id | default('manual', true) }}"
+  released: >-
+    {{ event == 'override_off' and trigger.from_state is not none and trigger.from_state.state == 'on' }}
+  light_on_before: "{{ lights | select('is_state', 'on') | list | count > 0 }}"
+  light_age_before: >-
+    {% set ns = namespace(t=0) %}
+    {% for l in lights if is_state(l, 'on') %}{% set ns.t = [ns.t, as_timestamp(states[l].last_changed)] | max %}{% endfor %}
+    {{ as_timestamp(now()) - ns.t }}
+
+# Only the selected entities start a run. Boundaries of unused modes are disabled.
 triggers:
   - trigger: state
     entity_id: !input motion_sensors
@@ -543,850 +781,316 @@ triggers:
 
   - trigger: state
     entity_id: !input motion_sensors
-    to: "off"
+    from: "on"
+    to: ["off", "unavailable", "unknown"]
     id: motion_off
+
+  - trigger: state
+    entity_id: !input light_entity
+    from: "off"
+    to: "on"
+    id: light_on
+
+  - trigger: numeric_state
+    entity_id: !input illuminance_sensor
+    below: !input lux_threshold
+    id: lux_dark
+
+  - trigger: state
+    entity_id: !input override_switch
+    to: "on"
+    id: override_on
+
+  - trigger: state
+    entity_id: !input override_switch
+    to: "off"
+    id: override_off
+
+  - trigger: state
+    entity_id: !input cleaning_button
+    to:
+    id: cleaning
+
+  - trigger: state
+    entity_id: !input automation_disable_switch
+    from: "on"
+    to: "off"
+    id: enabled
 
   - trigger: homeassistant
     event: start
     id: ha_start
 
+  - trigger: event
+    event_type: automation_reloaded
+    id: reloaded
+
+  - trigger: time
+    at: !input night_start
+    enabled: "{{ night_enabled and night_source == 'time' }}"
+    id: mode
+
+  - trigger: time
+    at: !input night_end
+    enabled: "{{ night_enabled and night_source == 'time' }}"
+    id: mode
+
+  - trigger: state
+    entity_id: !input night_switch
+    to: ["on", "off"]
+    enabled: "{{ night_enabled and night_source == 'entity' }}"
+    id: mode
+
+  - trigger: numeric_state
+    entity_id: sun.sun
+    attribute: elevation
+    below: !input night_sun_elevation
+    enabled: "{{ night_enabled and night_source == 'sun' }}"
+    id: mode
+
+  - trigger: numeric_state
+    entity_id: sun.sun
+    attribute: elevation
+    above: !input night_sun_elevation
+    enabled: "{{ night_enabled and night_source == 'sun' }}"
+    id: mode
+
   - trigger: time
     at: !input sleep_start
-    id: sleep_start
+    enabled: "{{ night_enabled and sleep_enabled and sleep_source == 'time' }}"
+    id: mode
 
-  # Filtered state_changed events are used for optional entities.
-  # An empty optional input simply never matches and therefore creates no load.
-  - trigger: event
-    event_type: state_changed
-    event_data:
-      entity_id: !input override_switch
-    id: override_changed
+  - trigger: time
+    at: !input sleep_end
+    enabled: "{{ night_enabled and sleep_enabled and sleep_source == 'time' }}"
+    id: mode
 
-  - trigger: event
-    event_type: state_changed
-    event_data:
-      entity_id: !input cleaning_button
-    id: cleaning_pressed
+  - trigger: state
+    entity_id: !input sleep_switch
+    to: ["on", "off"]
+    enabled: "{{ night_enabled and sleep_enabled and sleep_source == 'entity' }}"
+    id: mode
 
-  - trigger: time_pattern
-    minutes: "/5"
-    id: watchdog
+  - trigger: numeric_state
+    entity_id: sun.sun
+    attribute: elevation
+    below: !input sleep_sun_elevation
+    enabled: "{{ night_enabled and sleep_enabled and sleep_source == 'sun' }}"
+    id: mode
+
+  - trigger: numeric_state
+    entity_id: sun.sun
+    attribute: elevation
+    above: !input sleep_sun_elevation
+    enabled: "{{ night_enabled and sleep_enabled and sleep_source == 'sun' }}"
+    id: mode
+
+# These conditions are checked before a running run is replaced.
+conditions:
+  # The light coming on only matters when it was not caused by motion or a mode.
+  - condition: template
+    value_template: >-
+      {% set b = states(cleaning_button) if cleaning_button else '' %}
+      {{ event != 'light_on' or not (
+           sensors | select('is_state', 'on') | list | count > 0 or
+           (override_switch and is_state(override_switch, 'on')) or
+           as_timestamp(now()) - as_timestamp(b, 0) < cleaning_duration) }}
+  # Getting dark: only with motion present and not because our own light just went off.
+  - condition: template
+    value_template: >-
+      {% set ns = namespace(t=0) %}
+      {% for l in lights if states[l] is not none %}{% set ns.t = [ns.t, as_timestamp(states[l].last_changed)] | max %}{% endfor %}
+      {{ event != 'lux_dark' or (
+           sensors | select('is_state', 'on') | list | count > 0 and
+           not light_on_before and as_timestamp(now()) - ns.t > 120) }}
 
 actions:
-  - choose:
+  - if:
+      - condition: trigger
+        id: ha_start
+    then:
+      - delay:
+          seconds: !input startup_delay
 
-      # ======================================================
-      # MOTION ON
-      # ======================================================
-      - conditions:
-          - condition: trigger
-            id: motion_on
-          - condition: template
-            value_template: >-
-              {{ automation_disable_switch == '' or not is_state(automation_disable_switch, 'on') }}
-          - condition: template
-            value_template: >-
-              {{ override_switch == '' or not is_state(override_switch, 'on') }}
-          - condition: template
-            value_template: >-
-              {% if cleaning_button == '' %}
-                true
-              {% else %}
-                {% set s = states(cleaning_button) %}
-                {{ s in ['unknown','unavailable',''] or
-                   (as_timestamp(now()) - as_timestamp(s, 0)) >= cleaning_duration }}
-              {% endif %}
-        sequence:
-          - choose:
+  - variables:
+      run_start: "{{ as_timestamp(now()) }}"
 
-              # SLEEP MODE
-              - conditions:
-                  - condition: template
-                    value_template: >-
-                      {% set cur = now().strftime('%H:%M:%S') %}
-                      {% set night = night_enabled and
-                        ((night_start <= night_end and cur >= night_start and cur < night_end) or
-                         (night_start > night_end and (cur >= night_start or cur < night_end))) %}
-                      {% set sleep = sleep_enabled and
-                        ((sleep_start <= sleep_end and cur >= sleep_start and cur < sleep_end) or
-                         (sleep_start > sleep_end and (cur >= sleep_start or cur < sleep_end))) %}
-                      {{ night and sleep }}
-                sequence:
-                  - choose:
-                      - conditions:
-                          - condition: template
-                            value_template: "{{ color_temp_enabled }}"
-                        sequence:
-                          - action: light.turn_on
-                            target:
-                              entity_id: !input light_entity
-                            data:
-                              brightness_pct: !input sleep_brightness
-                              color_temp_kelvin: !input sleep_color_temp
-                              transition: !input sleep_fade_in
-                    default:
-                      - action: light.turn_on
-                        target:
-                          entity_id: !input light_entity
-                        data:
-                          brightness_pct: !input sleep_brightness
-                          transition: !input sleep_fade_in
-
-                  - wait_template: "{{ is_state(light_entity, 'on') }}"
-                    timeout: "00:00:03"
-                    continue_on_timeout: true
-
-                  - variables:
-                      sleep_activation_marker: >-
-                        {{ states[light_entity].last_changed.isoformat() if states[light_entity] is defined else '' }}
-
-                  - delay:
-                      seconds: !input sleep_max_duration
-
-                  - condition: template
-                    value_template: >-
-                      {{ automation_disable_switch == '' or not is_state(automation_disable_switch, 'on') }}
-                  - condition: template
-                    value_template: >-
-                      {{ override_switch == '' or not is_state(override_switch, 'on') }}
-                  - condition: template
-                    value_template: >-
-                      {% if cleaning_button == '' %}
-                        true
-                      {% else %}
-                        {% set s = states(cleaning_button) %}
-                        {{ s in ['unknown','unavailable',''] or
-                           (as_timestamp(now()) - as_timestamp(s, 0)) >= cleaning_duration }}
-                      {% endif %}
-                  - condition: state
-                    entity_id: !input light_entity
-                    state: "on"
-                  - condition: template
-                    value_template: >-
-                      {{ states[light_entity].last_changed.isoformat() == sleep_activation_marker }}
-                  - action: light.turn_off
-                    target:
-                      entity_id: !input light_entity
-                    data:
-                      transition: !input sleep_fade_out
-
-              # NIGHT MODE
-              - conditions:
-                  - condition: template
-                    value_template: >-
-                      {% set cur = now().strftime('%H:%M:%S') %}
-                      {{ night_enabled and
-                         ((night_start <= night_end and cur >= night_start and cur < night_end) or
-                          (night_start > night_end and (cur >= night_start or cur < night_end))) }}
-                sequence:
-                  - choose:
-                      - conditions:
-                          - condition: template
-                            value_template: "{{ color_temp_enabled }}"
-                        sequence:
-                          - action: light.turn_on
-                            target:
-                              entity_id: !input light_entity
-                            data:
-                              brightness_pct: !input night_brightness
-                              color_temp_kelvin: !input night_color_temp
-                              transition: !input night_fade_in
-                    default:
-                      - action: light.turn_on
-                        target:
-                          entity_id: !input light_entity
-                        data:
-                          brightness_pct: !input night_brightness
-                          transition: !input night_fade_in
-
-            # NORMAL MODE
-            default:
-              - condition: template
-                value_template: >-
-                  {% if illuminance_sensor == '' %}
-                    true
-                  {% else %}
-                    {% set value = states(illuminance_sensor) %}
-                    {{ value not in ['unknown','unavailable',''] and
-                       is_number(value) and (value | float) < lux_threshold }}
-                  {% endif %}
-              - choose:
-                  - conditions:
-                      - condition: template
-                        value_template: "{{ color_temp_enabled }}"
-                    sequence:
-                      - action: light.turn_on
-                        target:
-                          entity_id: !input light_entity
-                        data:
-                          brightness_pct: !input normal_brightness
-                          color_temp_kelvin: !input normal_color_temp
-                          transition: !input normal_fade_in
-                default:
-                  - action: light.turn_on
-                    target:
-                      entity_id: !input light_entity
-                    data:
-                      brightness_pct: !input normal_brightness
-                      transition: !input normal_fade_in
-
-      # ======================================================
-      # MOTION OFF -> DELAY -> CHECK ALL SENSORS AGAIN
-      # ======================================================
-      - conditions:
-          - condition: trigger
-            id: motion_off
-        sequence:
-          - condition: template
-            value_template: >-
-              {{ expand(motion_sensors) | selectattr('state', 'eq', 'on') | list | count == 0 }}
-          - delay:
-              seconds: !input no_motion_wait
-          - condition: template
-            value_template: >-
-              {{ automation_disable_switch == '' or not is_state(automation_disable_switch, 'on') }}
-          - condition: template
-            value_template: >-
-              {{ override_switch == '' or not is_state(override_switch, 'on') }}
-          - condition: template
-            value_template: >-
-              {% if cleaning_button == '' %}
-                true
-              {% else %}
-                {% set s = states(cleaning_button) %}
-                {{ s in ['unknown','unavailable',''] or
-                   (as_timestamp(now()) - as_timestamp(s, 0)) >= cleaning_duration }}
-              {% endif %}
-          - condition: template
-            value_template: >-
-              {{ expand(motion_sensors) | selectattr('state', 'eq', 'on') | list | count == 0 }}
-          - condition: state
-            entity_id: !input light_entity
-            state: "on"
-          - choose:
-              - conditions:
-                  - condition: template
-                    value_template: >-
-                      {% set cur = now().strftime('%H:%M:%S') %}
-                      {% set night = night_enabled and
-                        ((night_start <= night_end and cur >= night_start and cur < night_end) or
-                         (night_start > night_end and (cur >= night_start or cur < night_end))) %}
-                      {% set sleep = sleep_enabled and
-                        ((sleep_start <= sleep_end and cur >= sleep_start and cur < sleep_end) or
-                         (sleep_start > sleep_end and (cur >= sleep_start or cur < sleep_end))) %}
-                      {{ night and sleep }}
-                sequence:
-                  - action: light.turn_off
-                    target:
-                      entity_id: !input light_entity
-                    data:
-                      transition: !input sleep_fade_out
-              - conditions:
-                  - condition: template
-                    value_template: >-
-                      {% set cur = now().strftime('%H:%M:%S') %}
-                      {{ night_enabled and
-                         ((night_start <= night_end and cur >= night_start and cur < night_end) or
-                          (night_start > night_end and (cur >= night_start or cur < night_end))) }}
-                sequence:
-                  - action: light.turn_off
-                    target:
-                      entity_id: !input light_entity
-                    data:
-                      transition: !input night_fade_out
-            default:
-              - action: light.turn_off
-                target:
-                  entity_id: !input light_entity
-                data:
-                  transition: !input normal_fade_out
-
-      # ======================================================
-      # OPTIONAL ENTITY CHANGED: CONTINUOUS LIGHT ON
-      # ======================================================
-      - conditions:
-          - condition: trigger
-            id: override_changed
-          - condition: template
-            value_template: >-
-              {{ override_switch != '' }}
-          - condition: template
-            value_template: >-
-              {{ trigger.event.data.new_state is not none and trigger.event.data.new_state.state == 'on' }}
-          - condition: template
-            value_template: >-
-              {{ automation_disable_switch == '' or not is_state(automation_disable_switch, 'on') }}
-        sequence:
-          - choose:
-              - conditions:
-                  - condition: template
-                    value_template: "{{ color_temp_enabled }}"
-                sequence:
-                  - action: light.turn_on
-                    target:
-                      entity_id: !input light_entity
-                    data:
-                      brightness_pct: !input override_brightness
-                      color_temp_kelvin: !input override_color_temp
-                      transition: !input override_fade_in
-            default:
-              - action: light.turn_on
-                target:
-                  entity_id: !input light_entity
-                data:
-                  brightness_pct: !input override_brightness
-                  transition: !input override_fade_in
-
-      # ======================================================
-      # OPTIONAL ENTITY CHANGED: CONTINUOUS LIGHT OFF
-      # ======================================================
-      - conditions:
-          - condition: trigger
-            id: override_changed
-          - condition: template
-            value_template: >-
-              {{ override_switch != '' }}
-          - condition: template
-            value_template: >-
-              {{ trigger.event.data.new_state is not none and trigger.event.data.new_state.state != 'on' }}
-          - condition: template
-            value_template: >-
-              {{ automation_disable_switch == '' or not is_state(automation_disable_switch, 'on') }}
-        sequence:
-          - choose:
-              # Cleaning still active
-              - conditions:
-                  - condition: template
-                    value_template: >-
-                      {% if cleaning_button == '' %}
-                        false
-                      {% else %}
-                        {% set s = states(cleaning_button) %}
-                        {{ s not in ['unknown','unavailable',''] and
-                           (as_timestamp(now()) - as_timestamp(s, 0)) < cleaning_duration }}
-                      {% endif %}
-                sequence:
-                  - choose:
-                      - conditions:
-                          - condition: template
-                            value_template: "{{ color_temp_enabled }}"
-                        sequence:
-                          - action: light.turn_on
-                            target:
-                              entity_id: !input light_entity
-                            data:
-                              brightness_pct: 100
-                              color_temp_kelvin: !input cleaning_color_temp
-                              transition: !input cleaning_fade_in
-                    default:
-                      - action: light.turn_on
-                        target:
-                          entity_id: !input light_entity
-                        data:
-                          brightness_pct: 100
-                          transition: !input cleaning_fade_in
-
-              # Motion active -> re-evaluate motion mode
-              - conditions:
-                  - condition: template
-                    value_template: >-
-                      {{ expand(motion_sensors) | selectattr('state', 'eq', 'on') | list | count > 0 }}
-                sequence:
-                  - choose:
-                      - conditions:
-                          - condition: template
-                            value_template: >-
-                              {% set cur = now().strftime('%H:%M:%S') %}
-                              {% set night = night_enabled and
-                                ((night_start <= night_end and cur >= night_start and cur < night_end) or
-                                 (night_start > night_end and (cur >= night_start or cur < night_end))) %}
-                              {% set sleep = sleep_enabled and
-                                ((sleep_start <= sleep_end and cur >= sleep_start and cur < sleep_end) or
-                                 (sleep_start > sleep_end and (cur >= sleep_start or cur < sleep_end))) %}
-                              {{ night and sleep }}
-                        sequence:
-                          - choose:
-                              - conditions:
-                                  - condition: template
-                                    value_template: "{{ color_temp_enabled }}"
-                                sequence:
-                                  - action: light.turn_on
-                                    target:
-                                      entity_id: !input light_entity
-                                    data:
-                                      brightness_pct: !input sleep_brightness
-                                      color_temp_kelvin: !input sleep_color_temp
-                                      transition: !input sleep_fade_in
-                            default:
-                              - action: light.turn_on
-                                target:
-                                  entity_id: !input light_entity
-                                data:
-                                  brightness_pct: !input sleep_brightness
-                                  transition: !input sleep_fade_in
-                      - conditions:
-                          - condition: template
-                            value_template: >-
-                              {% set cur = now().strftime('%H:%M:%S') %}
-                              {{ night_enabled and
-                                 ((night_start <= night_end and cur >= night_start and cur < night_end) or
-                                  (night_start > night_end and (cur >= night_start or cur < night_end))) }}
-                        sequence:
-                          - choose:
-                              - conditions:
-                                  - condition: template
-                                    value_template: "{{ color_temp_enabled }}"
-                                sequence:
-                                  - action: light.turn_on
-                                    target:
-                                      entity_id: !input light_entity
-                                    data:
-                                      brightness_pct: !input night_brightness
-                                      color_temp_kelvin: !input night_color_temp
-                                      transition: !input night_fade_in
-                            default:
-                              - action: light.turn_on
-                                target:
-                                  entity_id: !input light_entity
-                                data:
-                                  brightness_pct: !input night_brightness
-                                  transition: !input night_fade_in
-                    default:
-                      - condition: template
-                        value_template: >-
-                          {% if illuminance_sensor == '' %}
-                            true
-                          {% else %}
-                            {% set value = states(illuminance_sensor) %}
-                            {{ value not in ['unknown','unavailable',''] and
-                               is_number(value) and (value | float) < lux_threshold }}
-                          {% endif %}
-                      - choose:
-                          - conditions:
-                              - condition: template
-                                value_template: "{{ color_temp_enabled }}"
-                            sequence:
-                              - action: light.turn_on
-                                target:
-                                  entity_id: !input light_entity
-                                data:
-                                  brightness_pct: !input normal_brightness
-                                  color_temp_kelvin: !input normal_color_temp
-                                  transition: !input normal_fade_in
-                        default:
-                          - action: light.turn_on
-                            target:
-                              entity_id: !input light_entity
-                            data:
-                              brightness_pct: !input normal_brightness
-                              transition: !input normal_fade_in
-            default:
-              - action: light.turn_off
-                target:
-                  entity_id: !input light_entity
-                data:
-                  transition: !input override_fade_out
-
-      # ======================================================
-      # OPTIONAL ENTITY CHANGED: CLEANING BUTTON
-      # ======================================================
-      - conditions:
-          - condition: trigger
-            id: cleaning_pressed
-          - condition: template
-            value_template: >-
-              {{ cleaning_button != '' }}
-          - condition: template
-            value_template: >-
-              {{ automation_disable_switch == '' or not is_state(automation_disable_switch, 'on') }}
-          - condition: template
-            value_template: >-
-              {{ override_switch == '' or not is_state(override_switch, 'on') }}
-        sequence:
-          - variables:
-              cleaning_press_marker: >-
-                {{ trigger.event.data.new_state.state if trigger.event.data.new_state is not none else '' }}
-          - choose:
-              - conditions:
-                  - condition: template
-                    value_template: "{{ color_temp_enabled }}"
-                sequence:
-                  - action: light.turn_on
-                    target:
-                      entity_id: !input light_entity
-                    data:
-                      brightness_pct: 100
-                      color_temp_kelvin: !input cleaning_color_temp
-                      transition: !input cleaning_fade_in
-            default:
-              - action: light.turn_on
-                target:
-                  entity_id: !input light_entity
-                data:
-                  brightness_pct: 100
-                  transition: !input cleaning_fade_in
-
-          - delay:
-              seconds: !input cleaning_duration
-
-          # A newer button press means this run is stale and must not end the mode.
-          - condition: template
-            value_template: >-
-              {{ cleaning_button == '' or states(cleaning_button) == cleaning_press_marker }}
-          - condition: template
-            value_template: >-
-              {{ automation_disable_switch == '' or not is_state(automation_disable_switch, 'on') }}
-
-          - choose:
-              - conditions:
-                  - condition: template
-                    value_template: >-
-                      {{ override_switch != '' and is_state(override_switch, 'on') }}
-                sequence:
-                  - choose:
-                      - conditions:
-                          - condition: template
-                            value_template: "{{ color_temp_enabled }}"
-                        sequence:
-                          - action: light.turn_on
-                            target:
-                              entity_id: !input light_entity
-                            data:
-                              brightness_pct: !input override_brightness
-                              color_temp_kelvin: !input override_color_temp
-                              transition: !input override_fade_in
-                    default:
-                      - action: light.turn_on
-                        target:
-                          entity_id: !input light_entity
-                        data:
-                          brightness_pct: !input override_brightness
-                          transition: !input override_fade_in
-
-              - conditions:
-                  - condition: template
-                    value_template: >-
-                      {{ expand(motion_sensors) | selectattr('state', 'eq', 'on') | list | count > 0 }}
-                sequence:
-                  - choose:
-                      - conditions:
-                          - condition: template
-                            value_template: >-
-                              {% set cur = now().strftime('%H:%M:%S') %}
-                              {% set night = night_enabled and
-                                ((night_start <= night_end and cur >= night_start and cur < night_end) or
-                                 (night_start > night_end and (cur >= night_start or cur < night_end))) %}
-                              {% set sleep = sleep_enabled and
-                                ((sleep_start <= sleep_end and cur >= sleep_start and cur < sleep_end) or
-                                 (sleep_start > sleep_end and (cur >= sleep_start or cur < sleep_end))) %}
-                              {{ night and sleep }}
-                        sequence:
-                          - choose:
-                              - conditions:
-                                  - condition: template
-                                    value_template: "{{ color_temp_enabled }}"
-                                sequence:
-                                  - action: light.turn_on
-                                    target:
-                                      entity_id: !input light_entity
-                                    data:
-                                      brightness_pct: !input sleep_brightness
-                                      color_temp_kelvin: !input sleep_color_temp
-                                      transition: !input sleep_fade_in
-                            default:
-                              - action: light.turn_on
-                                target:
-                                  entity_id: !input light_entity
-                                data:
-                                  brightness_pct: !input sleep_brightness
-                                  transition: !input sleep_fade_in
-                      - conditions:
-                          - condition: template
-                            value_template: >-
-                              {% set cur = now().strftime('%H:%M:%S') %}
-                              {{ night_enabled and
-                                 ((night_start <= night_end and cur >= night_start and cur < night_end) or
-                                  (night_start > night_end and (cur >= night_start or cur < night_end))) }}
-                        sequence:
-                          - choose:
-                              - conditions:
-                                  - condition: template
-                                    value_template: "{{ color_temp_enabled }}"
-                                sequence:
-                                  - action: light.turn_on
-                                    target:
-                                      entity_id: !input light_entity
-                                    data:
-                                      brightness_pct: !input night_brightness
-                                      color_temp_kelvin: !input night_color_temp
-                                      transition: !input night_fade_in
-                            default:
-                              - action: light.turn_on
-                                target:
-                                  entity_id: !input light_entity
-                                data:
-                                  brightness_pct: !input night_brightness
-                                  transition: !input night_fade_in
-                    default:
-                      - condition: template
-                        value_template: >-
-                          {% if illuminance_sensor == '' %}
-                            true
-                          {% else %}
-                            {% set value = states(illuminance_sensor) %}
-                            {{ value not in ['unknown','unavailable',''] and
-                               is_number(value) and (value | float) < lux_threshold }}
-                          {% endif %}
-                      - choose:
-                          - conditions:
-                              - condition: template
-                                value_template: "{{ color_temp_enabled }}"
-                            sequence:
-                              - action: light.turn_on
-                                target:
-                                  entity_id: !input light_entity
-                                data:
-                                  brightness_pct: !input normal_brightness
-                                  color_temp_kelvin: !input normal_color_temp
-                                  transition: !input normal_fade_in
-                        default:
-                          - action: light.turn_on
-                            target:
-                              entity_id: !input light_entity
-                            data:
-                              brightness_pct: !input normal_brightness
-                              transition: !input normal_fade_in
-            default:
-              - action: light.turn_off
-                target:
-                  entity_id: !input light_entity
-                data:
-                  transition: !input cleaning_fade_out
-
-      # ======================================================
-      # SLEEP START: if motion is already active, enter sleep mode
-      # ======================================================
-      - conditions:
-          - condition: trigger
-            id: sleep_start
-          - condition: template
-            value_template: "{{ sleep_enabled and night_enabled }}"
-          - condition: template
-            value_template: >-
-              {{ automation_disable_switch == '' or not is_state(automation_disable_switch, 'on') }}
-          - condition: template
-            value_template: >-
-              {{ override_switch == '' or not is_state(override_switch, 'on') }}
-          - condition: template
-            value_template: >-
-              {% if cleaning_button == '' %}
-                true
-              {% else %}
-                {% set s = states(cleaning_button) %}
-                {{ s in ['unknown','unavailable',''] or
-                   (as_timestamp(now()) - as_timestamp(s, 0)) >= cleaning_duration }}
-              {% endif %}
-          - condition: template
-            value_template: >-
-              {{ expand(motion_sensors) | selectattr('state', 'eq', 'on') | list | count > 0 }}
-          - condition: template
-            value_template: >-
+  # One pass per deadline. Practically 1-3 passes; the count is only a safety net.
+  - repeat:
+      count: 100
+      sequence:
+        # ====================================================================
+        # 1. Situation
+        # ====================================================================
+        - variables:
+            now_ts: "{{ as_timestamp(now()) }}"
+            first: "{{ repeat.first }}"
+            disabled: >-
+              {{ automation_disable_switch and is_state(automation_disable_switch, 'on') }}
+            override_active: "{{ override_switch and is_state(override_switch, 'on') }}"
+            cleaning_end: >-
+              {% set p = as_timestamp(states(cleaning_button), 0) if cleaning_button else 0 %}
+              {{ p + cleaning_duration if p > 0 else 0 }}
+            cleaning_active: "{{ now_ts < cleaning_end }}"
+            cleaning_ended: "{{ 0 <= now_ts - cleaning_end < 5 }}"
+            motion_mode: >-
               {% set cur = now().strftime('%H:%M:%S') %}
-              {{ (night_start <= night_end and cur >= night_start and cur < night_end) or
-                 (night_start > night_end and (cur >= night_start or cur < night_end)) }}
-        sequence:
-          - choose:
-              - conditions:
-                  - condition: template
-                    value_template: "{{ color_temp_enabled }}"
-                sequence:
-                  - action: light.turn_on
-                    target:
-                      entity_id: !input light_entity
-                    data:
-                      brightness_pct: !input sleep_brightness
-                      color_temp_kelvin: !input sleep_color_temp
-                      transition: !input sleep_fade_in
-            default:
-              - action: light.turn_on
-                target:
-                  entity_id: !input light_entity
-                data:
-                  brightness_pct: !input sleep_brightness
-                  transition: !input sleep_fade_in
-
-          - wait_template: "{{ is_state(light_entity, 'on') }}"
-            timeout: "00:00:03"
-            continue_on_timeout: true
-
-          - variables:
-              sleep_activation_marker: >-
-                {{ states[light_entity].last_changed.isoformat() if states[light_entity] is defined else '' }}
-
-          - delay:
-              seconds: !input sleep_max_duration
-
-          - condition: template
-            value_template: >-
-              {{ automation_disable_switch == '' or not is_state(automation_disable_switch, 'on') }}
-          - condition: template
-            value_template: >-
-              {{ override_switch == '' or not is_state(override_switch, 'on') }}
-          - condition: state
-            entity_id: !input light_entity
-            state: "on"
-          - condition: template
-            value_template: >-
-              {{ states[light_entity].last_changed.isoformat() == sleep_activation_marker }}
-          - action: light.turn_off
-            target:
-              entity_id: !input light_entity
-            data:
-              transition: !input sleep_fade_out
-
-      # ======================================================
-      # HOME ASSISTANT START FALLBACK
-      # ======================================================
-      - conditions:
-          - condition: trigger
-            id: ha_start
-        sequence:
-          - delay:
-              seconds: !input startup_delay
-          - condition: template
-            value_template: >-
-              {{ automation_disable_switch == '' or not is_state(automation_disable_switch, 'on') }}
-          - choose:
-              # Continuous light has highest active mode priority.
-              - conditions:
-                  - condition: template
-                    value_template: >-
-                      {{ override_switch != '' and is_state(override_switch, 'on') }}
-                sequence:
-                  - choose:
-                      - conditions:
-                          - condition: template
-                            value_template: "{{ color_temp_enabled }}"
-                        sequence:
-                          - action: light.turn_on
-                            target:
-                              entity_id: !input light_entity
-                            data:
-                              brightness_pct: !input override_brightness
-                              color_temp_kelvin: !input override_color_temp
-                              transition: !input override_fade_in
-                    default:
-                      - action: light.turn_on
-                        target:
-                          entity_id: !input light_entity
-                        data:
-                          brightness_pct: !input override_brightness
-                          transition: !input override_fade_in
-
-              # Cleaning mode may survive restart through input_button timestamp.
-              - conditions:
-                  - condition: template
-                    value_template: >-
-                      {% if cleaning_button == '' %}
-                        false
-                      {% else %}
-                        {% set s = states(cleaning_button) %}
-                        {{ s not in ['unknown','unavailable',''] and
-                           (as_timestamp(now()) - as_timestamp(s, 0)) < cleaning_duration }}
-                      {% endif %}
-                sequence:
-                  - choose:
-                      - conditions:
-                          - condition: template
-                            value_template: "{{ color_temp_enabled }}"
-                        sequence:
-                          - action: light.turn_on
-                            target:
-                              entity_id: !input light_entity
-                            data:
-                              brightness_pct: 100
-                              color_temp_kelvin: !input cleaning_color_temp
-                              transition: !input cleaning_fade_in
-                    default:
-                      - action: light.turn_on
-                        target:
-                          entity_id: !input light_entity
-                        data:
-                          brightness_pct: 100
-                          transition: !input cleaning_fade_in
-
-              # Normal fallback: if light is on but all motion is off, start a new grace period.
-              - conditions:
-                  - condition: state
-                    entity_id: !input light_entity
-                    state: "on"
-                  - condition: template
-                    value_template: >-
-                      {{ expand(motion_sensors) | selectattr('state', 'eq', 'on') | list | count == 0 }}
-                sequence:
-                  - delay:
-                      seconds: !input no_motion_wait
-                  - condition: template
-                    value_template: >-
-                      {{ automation_disable_switch == '' or not is_state(automation_disable_switch, 'on') }}
-                  - condition: template
-                    value_template: >-
-                      {{ override_switch == '' or not is_state(override_switch, 'on') }}
-                  - condition: template
-                    value_template: >-
-                      {% if cleaning_button == '' %}
-                        true
-                      {% else %}
-                        {% set s = states(cleaning_button) %}
-                        {{ s in ['unknown','unavailable',''] or
-                           (as_timestamp(now()) - as_timestamp(s, 0)) >= cleaning_duration }}
-                      {% endif %}
-                  - condition: template
-                    value_template: >-
-                      {{ expand(motion_sensors) | selectattr('state', 'eq', 'on') | list | count == 0 }}
-                  - action: light.turn_off
-                    target:
-                      entity_id: !input light_entity
-                    data:
-                      transition: !input normal_fade_out
-
-      # ======================================================
-      # WATCHDOG
-      # ======================================================
-      - conditions:
-          - condition: trigger
-            id: watchdog
-          - condition: state
-            entity_id: !input light_entity
-            state: "on"
-          - condition: template
-            value_template: >-
-              {{ automation_disable_switch == '' or not is_state(automation_disable_switch, 'on') }}
-          - condition: template
-            value_template: >-
-              {{ override_switch == '' or not is_state(override_switch, 'on') }}
-          - condition: template
-            value_template: >-
-              {% if cleaning_button == '' %}
-                true
-              {% else %}
-                {% set s = states(cleaning_button) %}
-                {{ s in ['unknown','unavailable',''] or
-                   (as_timestamp(now()) - as_timestamp(s, 0)) >= cleaning_duration }}
+              {% set elevation = state_attr('sun.sun', 'elevation') | float(90) %}
+              {% macro active(source, switch, limit, start, end) -%}
+                {%- if source == 'entity' -%}{{ 'y' if switch and is_state(switch, 'on') }}
+                {%- elif source == 'sun' -%}{{ 'y' if elevation < limit }}
+                {%- elif start <= end -%}{{ 'y' if start <= cur < end }}
+                {%- else -%}{{ 'y' if cur >= start or cur < end }}
+                {%- endif -%}
+              {%- endmacro %}
+              {% set night = night_enabled and
+                 active(night_source, night_switch, night_sun_elevation, night_start, night_end) | trim == 'y' %}
+              {% set sleep = night and sleep_enabled and
+                 active(sleep_source, sleep_switch, sleep_sun_elevation, sleep_start, sleep_end) | trim == 'y' %}
+              {{ 'sleep' if sleep else 'night' if night else 'normal' }}
+            mode: >-
+              {{ 'override' if override_active else 'cleaning' if cleaning_active else motion_mode }}
+            profile: >-
+              {{ {
+                'normal': {'b': normal_brightness, 'k': normal_color_temp, 'in': normal_fade_in,
+                           'out': normal_fade_out, 'wait': no_motion_wait},
+                'night': {'b': night_brightness, 'k': night_color_temp, 'in': night_fade_in,
+                          'out': night_fade_out,
+                          'wait': night_no_motion_wait if night_no_motion_wait >= 0 else no_motion_wait},
+                'sleep': {'b': sleep_brightness, 'k': sleep_color_temp, 'in': sleep_fade_in,
+                          'out': sleep_fade_out,
+                          'wait': sleep_no_motion_wait if sleep_no_motion_wait >= 0 else no_motion_wait},
+                'override': {'b': override_brightness, 'k': override_color_temp, 'in': override_fade_in},
+                'cleaning': {'b': cleaning_brightness, 'k': cleaning_color_temp, 'in': cleaning_fade_in}
+              }[mode] }}
+            motion: "{{ sensors | select('is_state', 'on') | list | count > 0 }}"
+            # Unavailable sensors are neither motion nor "no motion".
+            clear: "{{ sensors | select('is_state', 'off') | list | count == sensors | count }}"
+            light_on: "{{ lights | select('is_state', 'on') | list | count > 0 }}"
+            manual: >-
+              {% set modes = [normal_brightness, override_brightness, cleaning_brightness]
+                 + ([night_brightness] if night_enabled else [])
+                 + ([sleep_brightness] if night_enabled and sleep_enabled else []) %}
+              {% set ns = namespace(m=false) %}
+              {% for l in lights if is_state(l, 'on') and state_attr(l, 'brightness') is not none
+                 and now_ts - as_timestamp(states[l].last_changed) > profile['in'] + 3 %}
+                {% set pct = state_attr(l, 'brightness') / 2.55 %}
+                {% set d = namespace(x=100) %}
+                {% for m in modes %}{% set d.x = [d.x, (pct - m) | abs] | min %}{% endfor %}
+                {% if d.x > 2 %}{% set ns.m = true %}{% endif %}
+              {% endfor %}
+              {{ respect_manual and ns.m }}
+            lux_ok: >-
+              {% if not illuminance_sensor %}{{ true }}
+              {% elif is_number(states(illuminance_sensor)) %}{{ states(illuminance_sensor) | float < lux_threshold }}
+              {% else %}{{ lux_fallback == 'on' or (lux_fallback == 'sun' and is_state('sun.sun', 'below_horizon')) }}
               {% endif %}
-          - condition: template
-            value_template: >-
-              {{ expand(motion_sensors) | selectattr('state', 'eq', 'on') | list | count == 0 }}
-          - condition: template
-            value_template: >-
-              {{ (as_timestamp(now()) - as_timestamp(states[light_entity].last_changed)) >= watchdog_timeout }}
-        sequence:
-          - action: light.turn_off
-            target:
-              entity_id: !input light_entity
-            data:
-              transition: !input normal_fade_out
+            # A mode with priority over motion has just ended.
+            mode_left: "{{ (first and released) or cleaning_ended }}"
+            apply: >-
+              {% if mode == 'override' %}{{ first and event in ['override_on', 'ha_start'] }}
+              {% elif mode == 'cleaning' %}{{ first and (event in ['cleaning', 'ha_start'] or released) }}
+              {% elif manual %}{{ false }}
+              {% else %}
+                {{ (first and event in ['motion_on', 'lux_dark'] and motion and (mode != 'normal' or lux_ok))
+                   or (light_on and motion and (mode_left or (first and event == 'mode'))) }}
+              {% endif %}
 
-mode: parallel
-max: 20
+        - if: "{{ disabled }}"
+          then:
+            - stop: Automatik ist deaktiviert
+
+        # ====================================================================
+        # 2. Switch on or adjust - the only light.turn_on in this blueprint
+        # ====================================================================
+        - if: "{{ apply }}"
+          then:
+            - action: light.turn_on
+              target:
+                entity_id: "{{ lights }}"
+              data: >-
+                {{ dict({'brightness_pct': profile['b'], 'transition': profile['in']},
+                        **({'color_temp_kelvin': profile['k']} if color_temp_enabled else {})) }}
+            - if: "{{ not light_on }}"
+              then: !input turn_on_actions
+            - wait_template: "{{ lights | select('is_state', 'on') | list | count > 0 }}"
+              timeout: "00:00:30"
+              continue_on_timeout: true
+
+        - if: "{{ mode == 'override' }}"
+          then:
+            - stop: Dauerlicht ist aktiv
+
+        # ====================================================================
+        # 3. Next deadline (0 = none)
+        # ====================================================================
+        - variables:
+            deadline: >-
+              {% set ns = namespace(light=0, sensor=0) %}
+              {% for l in lights if is_state(l, 'on') %}
+                {% set ns.light = [ns.light, as_timestamp(states[l].last_changed)] | max %}
+              {% endfor %}
+              {% for s in sensors if states[s] is not none %}
+                {% set ns.sensor = [ns.sensor, as_timestamp(states[s].last_changed)] | max %}
+              {% endfor %}
+              {% if mode == 'cleaning' %}{{ cleaning_end }}
+              {% elif ns.light == 0 %}0
+              {% elif mode_left and clear %}{{ now_ts }}
+              {% else %}
+                {% set without_motion = ns.light > ns.sensor + 3 %}
+                {% set wait = no_motion_wait if manual else profile['wait'] %}
+                {% set ends = namespace(l=[]) %}
+                {# No motion: switch-off delay, or watchdog for light without motion #}
+                {% if clear %}
+                  {% if event == 'ha_start' %}{% set e = run_start + wait %}
+                  {% elif event == 'enabled' %}{% set e = run_start + watchdog_timeout %}
+                  {% elif without_motion %}{% set e = ns.light + [watchdog_timeout, wait] | max %}
+                  {% else %}{% set e = ns.sensor + wait %}
+                  {% endif %}
+                  {% set ends.l = ends.l + [e] %}
+                {% elif not motion %}
+                  {% set base = [ns.light, ns.sensor, run_start if event in ['ha_start', 'enabled'] else 0] | max %}
+                  {% set ends.l = ends.l + [base + watchdog_timeout] %}
+                {% endif %}
+                {# Sleep mode: hard limit per activation #}
+                {% if mode == 'sleep' and not manual and event != 'enabled' and not (clear and without_motion) %}
+                  {% set begin = [ns.light, cleaning_end] %}
+                  {% if override_switch and states[override_switch] is not none %}
+                    {% set begin = begin + [as_timestamp(states[override_switch].last_changed)] %}
+                  {% endif %}
+                  {# Light that was already on for longer than the limit starts a new activation #}
+                  {% if event == 'mode' or (event == 'motion_on' and light_on_before
+                        and light_age_before > sleep_max_duration) %}
+                    {% set begin = begin + [run_start] %}
+                  {% endif %}
+                  {% set ends.l = ends.l + [begin | max + sleep_max_duration] %}
+                {% endif %}
+                {{ ends.l | min if ends.l else 0 }}
+              {% endif %}
+
+        - if: "{{ deadline == 0 }}"
+          then:
+            - stop: Kein weiterer Zeitpunkt offen
+
+        # ====================================================================
+        # 4. Wait for the deadline or switch off - the only light.turn_off
+        # ====================================================================
+        - if: "{{ deadline - as_timestamp(now()) > 0.2 }}"
+          then:
+            - delay:
+                seconds: "{{ [deadline - as_timestamp(now()), 0] | max + 0.1 }}"
+          else:
+            - action: light.turn_off
+              target:
+                entity_id: "{{ lights }}"
+              data:
+                transition: >-
+                  {{ cleaning_fade_out if cleaning_ended else override_fade_out if mode_left
+                     else profile['out'] }}
+            - sequence: !input turn_off_actions
+            - stop: Licht ausgeschaltet
+
+mode: restart
 max_exceeded: silent
+trace:
+  stored_traces: 20
