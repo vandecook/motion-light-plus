@@ -2,7 +2,7 @@
 
 A flexible but deliberately compact **Home Assistant motion-light blueprint** for rooms where a simple motion trigger is not quite enough.
 
-**Version:** `1.2.2`  
+**Version:** `1.3.0`  
 **Repository:** `vandecook/motion-light-plus`
 
 ---
@@ -15,8 +15,12 @@ A flexible but deliberately compact **Home Assistant motion-light blueprint** fo
 - 😴 **Sleep mode** as a sub-mode of night mode
 - ⏱️ Configurable **maximum light-on duration in sleep mode**
 - 🔒 Optional **continuous-light override**
-- 🧹 Optional **cleaning mode** with temporary 100 % brightness
+- 🧹 Optional **cleaning mode** with its own brightness
 - ⛔ Optional **automation-off switch** for completely manual control
+- 🕰️ Night / sleep mode by **time, switch or sun elevation**
+- 💡 **Multiple lights**, areas, floors or labels
+- ✋ Optionally **keeps manually adjusted light**
+- 🧩 Optional **custom actions** after switching on / off
 - 🌡️ Optional **color-temperature control**
 - 🎚️ Separate **fade-in / fade-out** values for every operating mode
 - 🔄 **Restart fallback** after a Home Assistant restart
@@ -33,7 +37,9 @@ Einer oder mehrere Bewegungs- bzw. Präsenzmelder können ausgewählt werden.
 - Sobald **mindestens ein Sensor `on`** meldet, gilt Bewegung als erkannt.
 - Keine Bewegung liegt erst vor, wenn **alle Sensoren `off`** sind.
 - Ab diesem Zeitpunkt beginnt die konfigurierbare Nachlaufzeit.
-- Vor dem Ausschalten wird erneut geprüft, ob weiterhin keine Bewegung vorliegt.
+- Neue Bewegung startet die Nachlaufzeit von vorne.
+- Nacht- und Schlafmodus können eine eigene Nachlaufzeit haben (`0` = mit dem Sensor aus, `-1` = allgemeine Nachlaufzeit).
+- Ist ein Sensor nicht verfügbar, gilt das nicht als „keine Bewegung“. Dann schaltet erst der Watchdog aus.
 
 Damit eignet sich der Blueprint auch für Flure, Stiegenhäuser oder größere Räume mit mehreren Sensoren.
 
@@ -41,7 +47,7 @@ Damit eignet sich der Blueprint auch für Flure, Stiegenhäuser oder größere R
 
 Der Helligkeitssensor ist optional.
 
-Ist er konfiguriert, wird das Licht im normalen Tagesbetrieb nur eingeschaltet, wenn der Messwert unterhalb des eingestellten Lux-Grenzwerts liegt. Ohne Lux-Sensor wird diese Prüfung vollständig übersprungen.
+Ist er konfiguriert, wird das Licht im normalen Tagesbetrieb nur eingeschaltet, wenn der Messwert unterhalb des eingestellten Lux-Grenzwerts liegt. Wird es bei laufender Bewegung dunkel, schaltet das Licht nachträglich ein. Ohne Lux-Sensor wird diese Prüfung vollständig übersprungen. Für einen ausgefallenen Sensor ist das Verhalten wählbar.
 
 Die Lux-Prüfung gilt **nicht** für Nacht- und Schlafmodus.
 
@@ -53,6 +59,8 @@ Der Nachtmodus besitzt ein eigenes Zeitfenster und eigene Werte für:
 - Farbtemperatur
 - Fade-In
 - Fade-Out
+
+Statt nach Uhrzeit kann er auch über einen Schalter/Zeitplan oder den Sonnenstand gesteuert werden. Beginnt oder endet der Modus bei laufender Bewegung, wechselt brennendes Licht sofort.
 
 Zeitfenster über Mitternacht, beispielsweise `22:00 – 06:00`, werden unterstützt.
 
@@ -77,6 +85,8 @@ Der Schlafmodus besitzt eigene Werte für:
 
 Die maximale Leuchtdauer begrenzt eine Schlafmodus-Aktivierung auch dann, wenn weiterhin Bewegung erkannt wird. Eine spätere neue Bewegung kann das Licht erneut aktivieren.
 
+**Tipp für möglichst kurzes Licht:** Nachlaufzeit im Schlafmodus auf `0` und die maximale Leuchtdauer z. B. auf `30 s` stellen. Das Licht geht dann mit dem Sensor aus, bleibt bei längerer Bewegung aber an.
+
 ### 🔒 Dauerlicht
 
 Optional kann ein `switch` oder `input_boolean` als Dauerlicht-Override verwendet werden.
@@ -95,7 +105,7 @@ Optional kann ein `input_button` als Putz-Taster verwendet werden.
 
 Ein Tastendruck:
 
-1. schaltet das Licht auf **100 %**,
+1. schaltet das Licht auf die Putz-Helligkeit (Standard **100 %**),
 2. verwendet die konfigurierte Putz-Farbtemperatur,
 3. hält den Modus für die eingestellte Dauer aktiv.
 
@@ -207,15 +217,19 @@ Dadurch soll ein vor dem Neustart eingeschaltetes Licht nicht unbegrenzt eingesc
 
 ## ⚡ Ereignis- und Performance-Verhalten
 
-Optionale Eingänge wie Dauerlicht und Putz-Taster werden **gezielt nach Entity-ID gefiltert**. Der Blueprint lauscht nicht global auf alle `state_changed`-Events von Home Assistant.
+Der Blueprint startet **ausschließlich** durch:
 
-Dadurch erzeugen häufig aktualisierte Sensoren, Leistungswerte, MQTT-Entitäten oder andere Zustandsänderungen keine unnötigen Ausführungen dieser Automation.
+- Bewegungsmelder, Leuchte, Lux-Sensor (nur beim Unterschreiten des Grenzwerts), Dauerlicht-Schalter, Putz-Taster und Automatik-aus-Schalter, soweit ausgewählt
+- Beginn und Ende von Nacht- und Schlafmodus, nur für die gewählte Steuerungsart
+- Start von Home Assistant und Neuladen der Automationen
+
+Es gibt keinen `state_changed`-Event-Trigger, keinen Template-Trigger und kein Zeitraster. Reine Attributänderungen und alle anderen Entitäten lösen nichts aus. Ein automatischer Test stellt das sicher.
 
 ---
 
 ## 🛡️ Watchdog
 
-Der Watchdog prüft periodisch, ob ein Licht ungewöhnlich lange eingeschaltet ist, obwohl keine Bewegung erkannt wird.
+Der Watchdog schaltet Licht aus, das ohne Bewegung eingeschaltet wurde (z. B. von Hand) oder dessen Bewegungsmelder nicht verfügbar ist. Die Zeit beginnt mit dem Einschalten bzw. der letzten Sensoränderung.
 
 Er greift **nicht** ein, wenn:
 
@@ -230,7 +244,8 @@ Er greift **nicht** ein, wenn:
 ### Pflicht
 
 - mindestens ein `binary_sensor` für Bewegung oder Präsenz
-- eine `light`-Entity
+- mindestens eine `light`-Entity
+- Home Assistant 2024.10 oder neuer
 
 ### Optional
 

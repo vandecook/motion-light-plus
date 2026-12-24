@@ -1,0 +1,33 @@
+name: Validate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: minimum version (2024.10)
+            python: "3.12"
+            packages: pytest-homeassistant-custom-component==0.13.172 "josepy<2" "pycares<5"
+          - name: latest release
+            python: "3.14"
+            packages: pytest-homeassistant-custom-component
+    name: ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: pip install ${{ matrix.packages }} pytest-timeout yamllint
+      - run: yamllint -c .yamllint blueprints .github
+      - run: python scripts/check_version.py
+      - run: python -m pytest -q --timeout 60
